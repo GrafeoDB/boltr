@@ -100,6 +100,7 @@ jobs:
           files: lcov.info
           fail_ci_if_error: false
 
+  # Known problems in dependencies. Not in ci-ok, because a new advisory can turn it red without any change here
   security:
     name: Security Audit
     runs-on: ubuntu-latest
@@ -113,3 +114,17 @@ jobs:
 
       - name: Audit
         run: cargo audit
+
+  # The one required check: red when any job that ran failed or was cancelled. Coverage and the audit stay out,
+  # so an outside service or a new advisory does not block every merge.
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [check, test, drivers]
+    runs-on: ubuntu-latest
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: |
+          echo "A job that ran failed or was cancelled"
+          exit 1
+      - run: echo "Every job that ran passed"
