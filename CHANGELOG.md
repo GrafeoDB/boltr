@@ -2,6 +2,14 @@
 
 All notable changes to BoltR, a pure Rust implementation of the Bolt v5.x wire protocol (server framework and client).
 
+## [0.4.1] - 2026-12-15
+
+Maintenance release: updates the dependencies this package ships. The last full release is [0.4.0](https://github.com/GrafeoDB/boltr/releases/tag/v0.4.0).
+
+### Dependencies
+
+- **Locked dependencies are refreshed**: bytes 1.12.2, tokio 1.54.2 and uuid 1.29.3 in `Cargo.lock`, which this repository's builds and tests use. Crate users resolve their own versions.
+
 ## [0.4.0] - 2026-11-15
 
 Audit and toolchain release: an `AuthValidator` learns the address a LOGON comes from, and BoltR needs Rust 1.100 or newer. Breaking for every `AuthValidator` implementation: `validate` takes a second argument, `&AuthContext` (ignore it with `_context` where it is not needed). Stay on 0.3.1 for an older Rust.
