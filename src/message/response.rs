@@ -26,8 +26,10 @@ impl fmt::Display for ServerMessage {
             Self::Success { .. } => write!(f, "SUCCESS"),
             Self::Record { data } => write!(f, "RECORD({} fields)", data.len()),
             Self::Failure { metadata } => {
+                // Bolt 5.7 renamed `code` to `neo4j_code`.
                 let code = metadata
                     .get("code")
+                    .or_else(|| metadata.get("neo4j_code"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
                 write!(f, "FAILURE({code})")

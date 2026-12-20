@@ -480,6 +480,7 @@ pub(crate) async fn run_handshake_and_connection<S, B>(
         peer_addr,
         context.max_message_size,
     );
+    conn.set_version(version);
     conn.set_max_unauthenticated_message_size(context.max_unauthenticated_message_size);
     if let (Some(timeout), Some(deadline)) = (context.handshake_timeout, deadline) {
         conn.set_auth_deadline(timeout, deadline);
