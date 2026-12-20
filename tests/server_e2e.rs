@@ -28,6 +28,7 @@ use boltr::server::{
     ResultMetadata, ResultStream, RoutingServer, RoutingTable, SessionConfig, SessionHandle,
     SessionProperty, TransactionHandle,
 };
+use boltr::status;
 use boltr::types::{
     BoltDate, BoltDateTime, BoltDateTimeZoneId, BoltDict, BoltDuration, BoltLocalDateTime,
     BoltLocalTime, BoltNode, BoltPath, BoltPoint2D, BoltPoint3D, BoltRelationship, BoltTime,
@@ -2113,4 +2114,80 @@ mod client_api {
             .wait_until("session close", |b| b.count("close_session") == 1)
             .await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// FAILURE on Bolt 5.7+
+// ---------------------------------------------------------------------------
+
+/// The proposals of a Neo4j 6.x driver: manifest v1, 5.8..5.0, 4.4..4.2, 3.0.
+const DRIVER_6_PROPOSALS: [u8; 16] = [0, 0, 1, 0xFF, 0, 8, 8, 5, 0, 2, 4, 4, 0, 0, 0, 3];
+
+/// Expects a FAILURE and returns its metadata.
+async fn failure_metadata(client: &mut RawClient) -> BoltDict {
+    match client.recv().await {
+        ServerMessage::Failure { metadata } => metadata,
+        other => panic!("expected FAILURE, got {other:?}"),
+    }
+}
+
+fn string<'a>(metadata: &'a BoltDict, key: &str) -> Option<&'a str> {
+    metadata.get(key).and_then(BoltValue::as_str)
+}
+
+/// A driver that offers 5.8..5.0 gets Bolt 5.7, whose FAILURE names the
+/// Neo4j code `neo4j_code` and carries its GQLSTATUS, both for a backend
+/// error and for one BoltR raises itself.
+#[tokio::test]
+async fn bolt_5_7_failures_carry_gql_status() {
+    let (addr, _backend) = start_default_server().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let version = client_handshake(&mut stream, &DRIVER_6_PROPOSALS)
+        .await
+        .unwrap();
+    assert_eq!(version, (5, 7));
+    let mut client = RawClient::from_stream(stream);
+    client.send(&hello()).await;
+    client.success().await;
+    client.send(&logon_none()).await;
+    client.success().await;
+
+    client.send(&run("FAIL")).await;
+    let failure = failure_metadata(&mut client).await;
+    assert_eq!(failure.get("code"), None);
+    assert_eq!(string(&failure, "neo4j_code"), Some(status::SYNTAX_ERROR));
+    assert_eq!(string(&failure, "gql_status"), Some("42001"));
+    assert_eq!(
+        string(&failure, "description"),
+        Some("error: syntax error or access rule violation - invalid syntax")
+    );
+    assert!(string(&failure, "message").is_some_and(|m| m.contains("FAIL")));
+    let Some(BoltValue::Dict(record)) = failure.get("diagnostic_record") else {
+        panic!("no diagnostic_record in {failure:?}");
+    };
+    assert_eq!(string(record, "_classification"), Some("CLIENT_ERROR"));
+    client.send(&ClientMessage::Reset).await;
+    client.success().await;
+
+    // COMMIT outside a transaction: BoltR's own FAILURE.
+    client.send(&ClientMessage::Commit).await;
+    let failure = failure_metadata(&mut client).await;
+    assert_eq!(failure.get("code"), None);
+    assert_eq!(
+        string(&failure, "neo4j_code"),
+        Some(status::REQUEST_INVALID)
+    );
+    assert_eq!(string(&failure, "gql_status"), Some("08N06"));
+}
+
+/// Bolt 5.4 keeps the FAILURE of before: `code` and `message` only.
+#[tokio::test]
+async fn bolt_5_4_failures_keep_code_and_message() {
+    let (addr, _backend) = start_default_server().await;
+    let mut client = RawClient::login(addr).await;
+    client.send(&run("FAIL")).await;
+    let failure = failure_metadata(&mut client).await;
+    assert_eq!(string(&failure, "code"), Some(status::SYNTAX_ERROR));
+    assert!(failure.contains_key("message"));
+    assert_eq!(failure.len(), 2, "{failure:?}");
 }
