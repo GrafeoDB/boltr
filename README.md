@@ -23,7 +23,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-boltr = "0.4"
+boltr = "0.5"
 ```
 
 ### Implementing a Backend
@@ -90,7 +90,7 @@ Enable the `client` feature:
 
 ```toml
 [dependencies]
-boltr = { version = "0.4", features = ["client"] }
+boltr = { version = "0.5", features = ["client"] }
 ```
 
 ```rust
@@ -128,7 +128,7 @@ Enable the `ws` feature for Bolt-over-WebSocket:
 
 ```toml
 [dependencies]
-boltr = { version = "0.4", features = ["client", "ws"] }
+boltr = { version = "0.5", features = ["client", "ws"] }
 ```
 
 **Client:**
@@ -236,7 +236,7 @@ Application (Cypher statements, parameters, results)
 Enable all:
 
 ```toml
-boltr = { version = "0.4", features = ["client", "ws", "tls"] }
+boltr = { version = "0.5", features = ["client", "ws", "tls"] }
 ```
 
 ## Requirements
