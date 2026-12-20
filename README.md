@@ -6,7 +6,7 @@ Any Bolt-compatible database engine can plug in via the `BoltBackend` trait. Bol
 
 ## Features
 
-- **Spec-faithful:** Full Bolt v5.x protocol (5.1-5.4), all PackStream types, all message types
+- **Spec-faithful:** Full Bolt v5.x protocol (5.1-5.4, 5.6, 5.7), all PackStream types, all message types
 - **Pure Rust:** No C/C++ dependencies
 - **Lightweight:** Minimal deps: tokio, bytes, thiserror, tracing, async-trait, uuid
 - **Fast:** Efficient PackStream encoding, chunked streaming
@@ -81,6 +81,8 @@ Connection limits:
 - Before LOGON the limit is `.max_unauthenticated_message_size(bytes)` (default 64 KiB): decoding can multiply a message's size in memory a few hundred times, so this keeps what an unauthenticated client can make the server allocate small.
 - Inside an explicit transaction several results can be open at once: RUN answers with a `qid`, and PULL or DISCARD pick a result with `{"qid": n}`.
 - `.serve_listener(listener)` serves an already bound `tokio::net::TcpListener`, for example one bound to port 0 in tests.
+
+Errors reach the client as a FAILURE with the Neo4j status code of the `BoltError` (`BoltError::Query` carries its own, for example `boltr::status::TRANSACTION_TIMED_OUT` for a timeout or `TRANSACTION_OUTDATED` for a write conflict, which drivers retry). On Bolt 5.7 and later the FAILURE also carries the GQLSTATUS Neo4j sends with that code, such as `25N14` for a timeout, so drivers show it as `gql_status`; `boltr::status::gql_status(code)` gives it.
 
 ### Using the Client
 
