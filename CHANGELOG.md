@@ -2,6 +2,21 @@
 
 All notable changes to BoltR, a pure Rust implementation of the Bolt v5.x wire protocol (server framework and client).
 
+## [0.5.0] - Unreleased
+
+Error codes release: BoltR speaks Bolt 5.6 and 5.7, so current Neo4j drivers read a GQLSTATUS on every FAILURE, and a timeout has its own Neo4j code. A driver that offers 5.7 (such as the neo4j Python driver 6.x) now gets it instead of 5.4: its FAILURE names the code `neo4j_code`, and a `notifications` entry a backend adds to a result summary is not read on 5.6 and later (drivers read `statuses`). Breaking for code that names the type of `version::SUPPORTED_VERSIONS`: it is `[(u8, u8); 6]` (was `[(u8, u8); 4]`).
+
+### Added
+
+- **FAILURE carries a GQLSTATUS on Bolt 5.7 and later**: `neo4j_code`, `message`, `gql_status`, `description` and a `diagnostic_record` with `_classification`, with the GQLSTATUS Neo4j sends for the code: `42001` for a syntax error, `25N11` for `Neo.TransientError.Transaction.Outdated`, `25N14` for a timeout, `08N09` for an unavailable database, `42NFF` for a failed authentication or permission, `08N06` for an invalid request and `50N42` for any other code. Drivers showed `50N42` (unexpected error) for every code before.
+- **A timeout has a code**: `status::TRANSACTION_TIMED_OUT` is `Neo.ClientError.Transaction.TransactionTimedOut`, Neo4j's code for a transaction that ran past its timeout. It is a client error, so managed transactions do not retry it, as they retry `status::TRANSACTION_OUTDATED`.
+- **`boltr::status` names the Neo4j codes BoltR sends**: `SYNTAX_ERROR`, `TRANSACTION_OUTDATED`, `DATABASE_UNAVAILABLE`, `FORBIDDEN` and the others, with `status::gql_status(code)` for the GQLSTATUS and description of one.
+- **`BoltError::to_failure_metadata_for(version)`** builds the FAILURE of a Bolt version, and `Connection::set_version` gives a hand-built connection the version its handshake negotiated. `to_failure_metadata()` keeps the form of Bolt 5.6 and earlier.
+
+### Changed
+
+- **The handshake prefers Bolt 5.7**: then 5.6, then 5.4 down to 5.1; 5.5 is left out, as no Neo4j server negotiates it. The BoltR client still offers 5.4 to 5.1.
+
 ## [0.4.1] - 2026-12-15
 
 Maintenance release: updates the dependencies this package ships. The last full release is [0.4.0](https://github.com/GrafeoDB/boltr/releases/tag/v0.4.0).

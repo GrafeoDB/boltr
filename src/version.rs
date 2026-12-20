@@ -4,8 +4,12 @@
 pub const BOLT_MAGIC: [u8; 4] = [0x60, 0x60, 0xB0, 0x17];
 
 /// Supported Bolt versions (major, minor) in preference order.
-pub const SUPPORTED_VERSIONS: [(u8, u8); 4] = [
-    (5, 4), // Primary target
+///
+/// 5.5 is left out: no Neo4j server negotiates it.
+pub const SUPPORTED_VERSIONS: [(u8, u8); 6] = [
+    (5, 7), // FAILURE carries gql_status
+    (5, 6),
+    (5, 4),
     (5, 3),
     (5, 2),
     (5, 1), // Minimum (has LOGON/LOGOFF)
@@ -88,6 +92,10 @@ mod tests {
         proposals[1] = 3; // range
         proposals[2] = 6; // minor
         proposals[3] = 5; // major
+        assert_eq!(negotiate_version(&proposals), Some((5, 6)));
+        // 5.5 with range 1 (covers 5.5, 5.4): 5.5 is never negotiated.
+        proposals[1] = 1;
+        proposals[2] = 5;
         assert_eq!(negotiate_version(&proposals), Some((5, 4)));
     }
 
@@ -126,7 +134,7 @@ mod tests {
 
     #[test]
     fn negotiate_each_supported_minor_exactly() {
-        for minor in 1..=4u8 {
+        for minor in [1u8, 2, 3, 4, 6, 7] {
             let mut proposals = [0u8; 16];
             proposals[2] = minor;
             proposals[3] = 5;
@@ -136,8 +144,9 @@ mod tests {
 
     #[test]
     fn negotiate_rejects_unsupported_minors() {
-        // 5.0 has no LOGON and is not supported; 5.5 and later without a
-        // range reaching back to 5.4 are not supported either.
+        // 5.0 has no LOGON and is not supported, no Neo4j server negotiates
+        // 5.5, and 5.8 and later without a range reaching back to 5.7 are not
+        // supported either.
         for minor in [0u8, 5, 8, 255] {
             let mut proposals = [0u8; 16];
             proposals[2] = minor;
@@ -163,7 +172,7 @@ mod tests {
         let proposals = [
             0x00, 0x00, 0x01, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x08, 0x08, 0x05, 0, 0, 0, 0,
         ];
-        assert_eq!(negotiate_version(&proposals), Some((5, 4)));
+        assert_eq!(negotiate_version(&proposals), Some((5, 7)));
     }
 
     #[test]
@@ -171,6 +180,9 @@ mod tests {
         // Neo4j 5.x drivers: 5.4..5.0, 4.4..4.2, 4.1, 3.0.
         let proposals = [0, 4, 4, 5, 0, 2, 4, 4, 0, 0, 1, 4, 0, 0, 0, 3];
         assert_eq!(negotiate_version(&proposals), Some((5, 4)));
+        // Neo4j 6.x drivers: manifest v1, 5.8..5.0, 4.4..4.2, 3.0.
+        let proposals = [0, 0, 1, 0xFF, 0, 8, 8, 5, 0, 2, 4, 4, 0, 0, 0, 3];
+        assert_eq!(negotiate_version(&proposals), Some((5, 7)));
         // A 4.x-only driver gets no version.
         let proposals = [0, 2, 4, 4, 0, 0, 1, 4, 0, 0, 0, 3, 0, 0, 0, 0];
         assert_eq!(negotiate_version(&proposals), None);

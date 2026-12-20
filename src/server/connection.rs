@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::chunk::reader::DEFAULT_MAX_MESSAGE_SIZE;
 use crate::chunk::{ChunkReader, ChunkWriter};
-use crate::error::BoltError;
+use crate::error::{BoltError, failure_metadata};
 use crate::message::decode::decode_client_message;
 use crate::message::encode::encode_server_message;
 use crate::message::request::ClientMessage;
@@ -24,6 +24,7 @@ use crate::server::backend::{
 use crate::server::builder::DEFAULT_MAX_UNAUTHENTICATED_MESSAGE_SIZE;
 use crate::server::session_manager::SessionManager;
 use crate::server::state_machine::ConnectionState;
+use crate::status;
 use crate::types::{BoltDict, BoltValue};
 
 /// How long a closing connection keeps draining client input (see
@@ -144,6 +145,8 @@ pub struct Connection<R, W, B: BoltBackend> {
     transaction: Option<TransactionHandle>,
     results: OpenResults,
     peer_addr: SocketAddr,
+    /// The negotiated Bolt version, which decides the form of FAILURE.
+    version: (u8, u8),
     /// Set once reading failed (the peer closed or the stream broke).
     peer_gone: bool,
     /// Message size limit once authenticated.
@@ -187,10 +190,20 @@ where
             transaction: None,
             results: OpenResults::default(),
             peer_addr,
+            version: (5, 4),
             peer_gone: false,
             max_message_size,
             max_unauthenticated_message_size,
         }
+    }
+
+    /// Sets the Bolt version the handshake negotiated (the one
+    /// [`server_handshake`](crate::server::handshake::server_handshake)
+    /// returns). FAILURE takes its form: from Bolt 5.7 it carries
+    /// `neo4j_code` and `gql_status` instead of `code`. Without this call the
+    /// connection sends the Bolt 5.4 form.
+    pub fn set_version(&mut self, version: (u8, u8)) {
+        self.version = version;
     }
 
     /// Sets the message size limit that applies before authentication
@@ -290,7 +303,7 @@ where
                 Ok(msg) => msg,
                 Err(e) => {
                     tracing::warn!(%self.peer_addr, error = %e, "decode error");
-                    self.send_failure("Neo.ClientError.Request.InvalidFormat", &e.to_string())
+                    self.send_failure(status::REQUEST_INVALID_FORMAT, &e.to_string())
                         .await?;
                     self.state = self.state.after_protocol_violation();
                     continue;
@@ -317,8 +330,7 @@ where
                         message_name(&msg),
                         self.state
                     );
-                    self.send_failure("Neo.ClientError.Request.Invalid", &message)
-                        .await?;
+                    self.send_failure(status::REQUEST_INVALID, &message).await?;
                     self.state = self.state.after_protocol_violation();
                 }
                 continue;
@@ -331,18 +343,15 @@ where
                     msg = message_name(&msg),
                     "message before authentication",
                 );
-                self.send_failure(
-                    "Neo.ClientError.Security.Unauthorized",
-                    "authentication required",
-                )
-                .await?;
+                self.send_failure(status::UNAUTHORIZED, "authentication required")
+                    .await?;
                 self.state = ConnectionState::Defunct;
                 break;
             }
 
             if let Err(e) = self.handle_message(&msg).await {
                 tracing::debug!(%self.peer_addr, error = %e, "handler error");
-                let meta = e.to_failure_metadata();
+                let meta = e.to_failure_metadata_for(self.version);
                 self.send_message(&ServerMessage::Failure { metadata: meta })
                     .await?;
                 self.state = self.state.transition_failure(&msg);
@@ -385,7 +394,7 @@ where
                 // stream position is unknown now, so report and close.
                 tracing::warn!(%self.peer_addr, error = %e, "framing error");
                 let _ = self
-                    .send_failure("Neo.ClientError.Request.Invalid", &e.to_string())
+                    .send_failure(status::REQUEST_INVALID, &e.to_string())
                     .await;
                 None
             }
@@ -838,13 +847,9 @@ where
     }
 
     async fn send_failure(&mut self, code: &str, message: &str) -> Result<(), BoltError> {
-        self.send_message(&ServerMessage::Failure {
-            metadata: BoltDict::from([
-                ("code".into(), BoltValue::String(code.into())),
-                ("message".into(), BoltValue::String(message.into())),
-            ]),
-        })
-        .await
+        let metadata = failure_metadata(code, message.to_string(), self.version);
+        self.send_message(&ServerMessage::Failure { metadata })
+            .await
     }
 
     async fn send_ignored(&mut self) -> Result<(), BoltError> {

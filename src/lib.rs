@@ -47,6 +47,7 @@
 //! - **`message`**, protocol message types and serialization
 //! - **`types`**, Bolt value types (scalars, graph structures, temporal, spatial)
 //! - **`server`**, server framework with `BoltBackend` trait
+//! - **`status`**, Neo4j status codes and their GQLSTATUS for FAILURE
 //! - **`client`**, client for connecting to Bolt servers (feature-gated)
 
 #![forbid(unsafe_code)]
@@ -56,6 +57,7 @@ pub mod error;
 pub mod message;
 pub mod packstream;
 pub mod server;
+pub mod status;
 pub mod types;
 pub mod version;
 

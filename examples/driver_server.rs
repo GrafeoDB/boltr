@@ -1,7 +1,8 @@
 //! A minimal BoltR server for testing official Neo4j drivers against BoltR.
 //!
-//! The backend understands one fake statement, `ROWS n`, which returns `n`
-//! records `[i]` (column `i`, `i` from 0). Any credentials are accepted.
+//! The backend understands two fake statements: `ROWS n`, which returns `n`
+//! records `[i]` (column `i`, `i` from 0), and `FAIL <neo4j code>`, which
+//! fails with that Neo4j status code. Any credentials are accepted.
 //!
 //! ```text
 //! cargo run --example driver_server -- 127.0.0.1:7687
@@ -66,6 +67,12 @@ impl BoltBackend for RowsBackend {
         _extra: &BoltDict,
         _transaction: Option<&TransactionHandle>,
     ) -> Result<ResultStream, BoltError> {
+        if let Some(code) = query.strip_prefix("FAIL ") {
+            return Err(BoltError::Query {
+                code: code.trim().to_string(),
+                message: format!("failing as asked: {query}"),
+            });
+        }
         let count = query
             .strip_prefix("ROWS ")
             .and_then(|n| n.trim().parse::<i64>().ok())

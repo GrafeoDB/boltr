@@ -6,7 +6,7 @@ Any Bolt-compatible database engine can plug in via the `BoltBackend` trait. Bol
 
 ## Features
 
-- **Spec-faithful:** Full Bolt v5.x protocol (5.1-5.4), all PackStream types, all message types
+- **Spec-faithful:** Full Bolt v5.x protocol (5.1-5.4, 5.6, 5.7), all PackStream types, all message types
 - **Pure Rust:** No C/C++ dependencies
 - **Lightweight:** Minimal deps: tokio, bytes, thiserror, tracing, async-trait, uuid
 - **Fast:** Efficient PackStream encoding, chunked streaming
@@ -23,7 +23,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-boltr = "0.4"
+boltr = "0.5"
 ```
 
 ### Implementing a Backend
@@ -82,13 +82,15 @@ Connection limits:
 - Inside an explicit transaction several results can be open at once: RUN answers with a `qid`, and PULL or DISCARD pick a result with `{"qid": n}`.
 - `.serve_listener(listener)` serves an already bound `tokio::net::TcpListener`, for example one bound to port 0 in tests.
 
+Errors reach the client as a FAILURE with the Neo4j status code of the `BoltError` (`BoltError::Query` carries its own, for example `boltr::status::TRANSACTION_TIMED_OUT` for a timeout or `TRANSACTION_OUTDATED` for a write conflict, which drivers retry). On Bolt 5.7 and later the FAILURE also carries the GQLSTATUS Neo4j sends with that code, such as `25N14` for a timeout, so drivers show it as `gql_status`; `boltr::status::gql_status(code)` gives it.
+
 ### Using the Client
 
 Enable the `client` feature:
 
 ```toml
 [dependencies]
-boltr = { version = "0.4", features = ["client"] }
+boltr = { version = "0.5", features = ["client"] }
 ```
 
 ```rust
@@ -126,7 +128,7 @@ Enable the `ws` feature for Bolt-over-WebSocket:
 
 ```toml
 [dependencies]
-boltr = { version = "0.4", features = ["client", "ws"] }
+boltr = { version = "0.5", features = ["client", "ws"] }
 ```
 
 **Client:**
@@ -234,7 +236,7 @@ Application (Cypher statements, parameters, results)
 Enable all:
 
 ```toml
-boltr = { version = "0.4", features = ["client", "ws", "tls"] }
+boltr = { version = "0.5", features = ["client", "ws", "tls"] }
 ```
 
 ## Requirements
