@@ -2,7 +2,7 @@
 
 All notable changes to BoltR, a pure Rust implementation of the Bolt v5.x wire protocol (server framework and client).
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-20
 
 Error codes release: BoltR speaks Bolt 5.6 and 5.7, so current Neo4j drivers read a GQLSTATUS on every FAILURE, and a timeout has its own Neo4j code. A driver that offers 5.7 (such as the neo4j Python driver 6.x) now gets it instead of 5.4: its FAILURE names the code `neo4j_code`, and a `notifications` entry a backend adds to a result summary is not read on 5.6 and later (drivers read `statuses`). Breaking for code that names the type of `version::SUPPORTED_VERSIONS`: it is `[(u8, u8); 6]` (was `[(u8, u8); 4]`).
 
