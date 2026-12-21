@@ -2,6 +2,25 @@
 
 All notable changes to BoltR, a pure Rust implementation of the Bolt v5.x wire protocol (server framework and client).
 
+## [0.5.1] - Unreleased
+
+Server hooks release: a RESET or a disconnect reaches the backend while a statement runs, a `neo4j://` driver can be routed to the address it connected to, and PULL writes its records in batches. No API breaks; a client that sends messages between a running statement and its RESET now gets IGNORED for them, as from Neo4j.
+
+### Added
+
+- **`BoltBackend::interrupt` stops a running statement**: the connection calls it when the client sends RESET, or disconnects, while `execute` or `begin_transaction` runs, so a backend can cancel the work and return an error (Neo4j sends `Neo.ClientError.Transaction.Terminated`). The default does nothing, as before.
+- **`routing_address(routing_context)` gives the address a driver connected to**: the host and port of its `neo4j://` URI, for a `route` answer in place of a bind address such as `0.0.0.0:7687`, which sends drivers nowhere.
+- **`RoutingTable::single_server(address, db)` builds a single-server routing table**: the address in the WRITE, READ and ROUTE roles, with a TTL of 300 seconds.
+- **A hand-built `Connection` can set its limits**: `set_auth_deadline` and `set_max_unauthenticated_message_size` are public, as `set_version` is, so a server with its own accept loop applies the same limits as `BoltServer`.
+- **`ChunkReader::read_message` is cancel-safe**: a read dropped in a `tokio::select!` loses no bytes, and the next call continues the message.
+
+### Changed
+
+- **Messages before a RESET are IGNORED**: a message the client sent between a running statement and its RESET is answered with IGNORED, not run, as Neo4j does. While a statement runs, the connection reads up to 64 messages or 256 KiB ahead to find the RESET.
+- **PULL writes its records in batches**: records go out with the closing SUCCESS, or every 64 KiB, in place of one write per record; 1000 records take 4 writes (was 1004).
+- **`execute` and `begin_transaction` run on a task of their own**: so `interrupt` reaches a call that holds its thread (`block_in_place`). A `tokio::task_local!` value set around `Connection::run` is not visible inside them.
+- **`TlsConfig::from_pem` uses the installed crypto provider**: the process default when one is installed, else aws-lc-rs, without the builder that rustls 0.23.49 deprecates.
+
 ## [0.5.0] - 2026-12-20
 
 Error codes release: BoltR speaks Bolt 5.6 and 5.7, so current Neo4j drivers read a GQLSTATUS on every FAILURE, and a timeout has its own Neo4j code. A driver that offers 5.7 (such as the neo4j Python driver 6.x) now gets it instead of 5.4: its FAILURE names the code `neo4j_code`, and a `notifications` entry a backend adds to a result summary is not read on 5.6 and later (drivers read `statuses`). Breaking for code that names the type of `version::SUPPORTED_VERSIONS`: it is `[(u8, u8); 6]` (was `[(u8, u8); 4]`).
