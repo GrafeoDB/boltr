@@ -14,7 +14,7 @@ Any Bolt-compatible database engine can plug in via the `BoltBackend` trait. Bol
 - **WebSocket:** Optional Bolt-over-WebSocket via `ws` feature flag (tokio-tungstenite)
 - **TLS:** Optional TLS via `tls` feature flag (tokio-rustls), works with both TCP and WebSocket (WSS)
 - **Auth:** Pluggable authentication via `AuthValidator` trait
-- **Interruptible:** A RESET or a disconnect reaches the backend while a statement runs (`BoltBackend::interrupt`)
+- **Interruptible:** A RESET, or a disconnect without GOODBYE, reaches the backend while a statement runs (`BoltBackend::interrupt`)
 - **Observability:** Structured tracing via `tracing` crate
 - **Shutdown:** Stop accepting connections on signal (open connections run until their clients disconnect)
 
@@ -54,7 +54,7 @@ impl BoltBackend for MyDatabase {
 
 Two optional methods matter for official drivers:
 
-- `interrupt(session)` is called when the client sends RESET, or disconnects, while `execute` or `begin_transaction` runs. Drivers send RESET to abandon a statement (cypher-shell does on Ctrl-C), so cancel the running statement there and let `execute` return an error. The call runs on a task of its own, so this works while `execute` holds its thread (`block_in_place`). Messages the client sent between the statement and the RESET are answered with IGNORED.
+- `interrupt(session)` is called when the client sends RESET, or disconnects without GOODBYE, while `execute` or `begin_transaction` runs. Drivers send RESET to abandon a statement (cypher-shell does on Ctrl-C), so cancel the running statement there and let `execute` return an error. A GOODBYE does not interrupt: a driver that writes and then says GOODBYE expects the write to finish. The interrupt is for the session, not for one call: a driver that sends RUN, PULL and RESET in one write interrupts before `execute` has started, and an interrupt can also come just after it returned. So record it on the session, check it when `execute` or `begin_transaction` starts and while it runs, and clear it in `reset_session` or `close_session`, one of which comes before the session's next call. The call runs on a task of its own, so this works while `execute` holds its thread (`block_in_place`). Messages the client sent between the statement and the RESET are answered with IGNORED.
 - `route(...)` answers `neo4j://` drivers. A single server returns itself in every role, at an address the client can reach: `routing_address(routing_context)` is the host and port the driver connected to, which still works when the server is bound to `0.0.0.0` or published under another port.
 
 ```rust

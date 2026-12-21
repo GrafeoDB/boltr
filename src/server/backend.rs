@@ -254,19 +254,27 @@ pub trait BoltBackend: Send + Sync + 'static {
     // -- Interruption --
 
     /// Stops the work `session` is doing: the client sent RESET, or
-    /// disconnected, while [`execute`](Self::execute) or
+    /// disconnected without GOODBYE, while [`execute`](Self::execute) or
     /// [`begin_transaction`](Self::begin_transaction) ran for it.
     ///
     /// RESET is Bolt's "stop what you are doing", which drivers send to
     /// abandon a statement (and cypher-shell sends on Ctrl-C). A backend
-    /// that can cancel running work should do it here, for example by
-    /// triggering the statement's cancellation token, and let the running
+    /// that can cancel running work should do it here and let the running
     /// call return an error (Neo4j answers with
     /// `Neo.ClientError.Transaction.Terminated`). The connection sends that
     /// answer, IGNORED for the messages the client sent before the RESET, and
     /// then handles the RESET as usual ([`reset_session`](Self::reset_session)).
     /// After a disconnect it cleans up as always: the open transaction is
-    /// rolled back and the session closed.
+    /// rolled back and the session closed. A GOODBYE does not interrupt: a
+    /// driver that writes and then says GOODBYE expects the write to finish.
+    ///
+    /// An interrupt is for the session, not for one call: it can arrive
+    /// before the call has started (a driver that sends RUN, PULL and RESET
+    /// in one write) or after it has returned. Record it on the session,
+    /// check it when `execute` or `begin_transaction` starts as well as while
+    /// it runs, and clear it in [`reset_session`](Self::reset_session) or
+    /// [`close_session`](Self::close_session): the connection calls one of
+    /// them before the session's next `execute` or `begin_transaction`.
     ///
     /// Called at most once per call. The call runs on a task of its own, so
     /// `interrupt` reaches it even while it holds its thread (for example in

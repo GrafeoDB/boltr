@@ -44,8 +44,9 @@ const MAX_OPEN_RESULTS: usize = 1024;
 const WRITE_BATCH: usize = 64 * 1024;
 
 /// Messages, and their bytes, read ahead while a backend call runs (see
-/// `interruptible`), past which the connection stops reading until the call
-/// returns.
+/// `interruptible`): the connection stops reading once this many are waiting,
+/// until the call returns. Thresholds, not caps: the last read can add one
+/// message of up to the maximum message size.
 const MAX_READ_AHEAD: usize = 64;
 const MAX_READ_AHEAD_BYTES: usize = 256 * 1024;
 
@@ -904,13 +905,15 @@ where
     }
 
     /// Queues a RECORD for the next `send_message`, writing the queue out
-    /// (without a flush) once it holds [`WRITE_BATCH`] bytes.
+    /// once it holds [`WRITE_BATCH`] bytes.
     async fn queue_record(&mut self, data: Vec<BoltValue>) -> Result<(), BoltError> {
         let mut buf = BytesMut::new();
         encode_server_message(&mut buf, &ServerMessage::Record { data });
         self.writer.queue_message(&buf);
         if self.writer.queued_len() >= WRITE_BATCH {
             self.writer.write_queued().await?;
+            // WebSocket sends what was written as one message only on flush.
+            self.writer.flush().await?;
         }
         Ok(())
     }
@@ -930,7 +933,9 @@ where
     ///
     /// The call runs on a task of its own: a backend may block its thread
     /// (`block_in_place`), and this task must still read. A RESET, the end
-    /// of the input or a read error calls [`BoltBackend::interrupt`] (once).
+    /// of the input or a read error calls [`BoltBackend::interrupt`] (once),
+    /// whether the call has started yet or has already returned: the backend
+    /// keeps it for the session until `reset_session` or `close_session`.
     /// Every read goes to `read_ahead`, which the message loop handles after
     /// the call, in order (see [`can_read_ahead`] for when reading stops).
     async fn interruptible<T: Send + 'static>(
@@ -975,8 +980,8 @@ impl<T> Drop for AbortOnDrop<T> {
 
 /// Whether to read on while a backend call runs: not after a RESET (it
 /// already interrupted), a GOODBYE (the end of input after it is an orderly
-/// close, not an interrupt) or an error, nor once [`MAX_READ_AHEAD`]
-/// messages or [`MAX_READ_AHEAD_BYTES`] are waiting.
+/// close, so the statements before it finish) or an error, nor once
+/// [`MAX_READ_AHEAD`] messages or [`MAX_READ_AHEAD_BYTES`] are waiting.
 fn can_read_ahead(read_ahead: &VecDeque<Result<BytesMut, BoltError>>) -> bool {
     let ended = read_ahead.back().is_some_and(|read| {
         read.as_ref().map_or(true, |message| {
