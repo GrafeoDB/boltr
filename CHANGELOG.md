@@ -2,13 +2,13 @@
 
 All notable changes to BoltR, a pure Rust implementation of the Bolt v5.x wire protocol (server framework and client).
 
-## [0.5.1] - Unreleased
+## [0.5.1] - 2026-12-21
 
-Server hooks release: a RESET or a disconnect reaches the backend while a statement runs, a `neo4j://` driver can be routed to the address it connected to, and PULL writes its records in batches. No API breaks; a client that sends messages between a running statement and its RESET now gets IGNORED for them, as from Neo4j.
+Server hooks release: a RESET, or a disconnect without GOODBYE, reaches the backend while a statement runs, a `neo4j://` driver can be routed to the address it connected to, and PULL writes its records in batches. No API breaks; a client that sends messages between a running statement and its RESET now gets IGNORED for them, as from Neo4j.
 
 ### Added
 
-- **`BoltBackend::interrupt` stops a running statement**: the connection calls it when the client sends RESET, or disconnects, while `execute` or `begin_transaction` runs, so a backend can cancel the work and return an error (Neo4j sends `Neo.ClientError.Transaction.Terminated`). The default does nothing, as before.
+- **`BoltBackend::interrupt` stops a running statement**: the connection calls it when the client sends RESET, or disconnects without GOODBYE (a write followed by GOODBYE still finishes), while `execute` or `begin_transaction` runs, so a backend can cancel the work and return an error, as Neo4j does with `Neo.ClientError.Transaction.Terminated`; the default does nothing. The interrupt is for the session and can come before the call starts or after it returns, so a backend records it on the session, checks it when the call starts and clears it in `reset_session` or `close_session`.
 - **`routing_address(routing_context)` gives the address a driver connected to**: the host and port of its `neo4j://` URI, for a `route` answer in place of a bind address such as `0.0.0.0:7687`, which sends drivers nowhere.
 - **`RoutingTable::single_server(address, db)` builds a single-server routing table**: the address in the WRITE, READ and ROUTE roles, with a TTL of 300 seconds.
 - **A hand-built `Connection` can set its limits**: `set_auth_deadline` and `set_max_unauthenticated_message_size` are public, as `set_version` is, so a server with its own accept loop applies the same limits as `BoltServer`.
@@ -16,8 +16,8 @@ Server hooks release: a RESET or a disconnect reaches the backend while a statem
 
 ### Changed
 
-- **Messages before a RESET are IGNORED**: a message the client sent between a running statement and its RESET is answered with IGNORED, not run, as Neo4j does. While a statement runs, the connection reads up to 64 messages or 256 KiB ahead to find the RESET.
-- **PULL writes its records in batches**: records go out with the closing SUCCESS, or every 64 KiB, in place of one write per record; 1000 records take 4 writes (was 1004).
+- **Messages before a RESET are IGNORED**: a message the client sent between a running statement and its RESET is answered with IGNORED, not run, as Neo4j does. While a statement runs, the connection reads ahead to find the RESET until 64 messages or 256 KiB are waiting, so at most 256 KiB plus one message of up to `max_message_size`.
+- **PULL writes its records in batches**: records go out with the closing SUCCESS, or every 64 KiB over TCP, TLS and WebSocket, in place of one write per record; 1000 records take 4 writes (was 1004).
 - **`execute` and `begin_transaction` run on a task of their own**: so `interrupt` reaches a call that holds its thread (`block_in_place`). A `tokio::task_local!` value set around `Connection::run` is not visible inside them.
 - **`TlsConfig::from_pem` uses the installed crypto provider**: the process default when one is installed, else aws-lc-rs, without the builder that rustls 0.23.49 deprecates.
 
