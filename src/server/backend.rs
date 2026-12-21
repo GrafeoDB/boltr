@@ -79,6 +79,62 @@ pub struct RoutingTable {
     pub servers: Vec<RoutingServer>,
 }
 
+impl RoutingTable {
+    /// The table of a single server that takes every role (WRITE, READ and
+    /// ROUTE) at `address`, for the database `db`, valid for 300 seconds
+    /// (Neo4j's default routing TTL; change `ttl` for another).
+    ///
+    /// ```
+    /// use boltr::server::RoutingTable;
+    ///
+    /// let table = RoutingTable::single_server("db.example.com:7687", "neo4j");
+    /// assert_eq!(table.ttl, 300);
+    /// assert_eq!(table.servers.len(), 3);
+    /// assert!(table.servers.iter().all(|s| s.addresses == ["db.example.com:7687"]));
+    /// ```
+    #[must_use]
+    pub fn single_server(address: impl Into<String>, db: impl Into<String>) -> Self {
+        let address = address.into();
+        Self {
+            ttl: 300,
+            db: db.into(),
+            servers: ["WRITE", "READ", "ROUTE"]
+                .into_iter()
+                .map(|role| RoutingServer {
+                    addresses: vec![address.clone()],
+                    role: role.to_string(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The address the driver connected to: `address` in the routing context of
+/// a ROUTE message.
+///
+/// Drivers put the host and port of the `neo4j://` URI the application used
+/// there (`neo4j://db.example.com` gives `db.example.com:7687`), so a single
+/// server can answer ROUTE with an address its clients reach whatever it is
+/// bound to: `0.0.0.0`, a container port published under another number, a
+/// TCP proxy. A server with a configured advertised address should prefer
+/// that one, and fall back to this before its bind address.
+///
+/// ```
+/// use boltr::server::routing_address;
+/// use boltr::types::{BoltDict, BoltValue};
+///
+/// let context = BoltDict::from([(
+///     "address".to_string(),
+///     BoltValue::String("localhost:7687".to_string()),
+/// )]);
+/// assert_eq!(routing_address(&context), Some("localhost:7687"));
+/// assert_eq!(routing_address(&BoltDict::new()), None);
+/// ```
+#[must_use]
+pub fn routing_address(routing_context: &BoltDict) -> Option<&str> {
+    routing_context.get("address").and_then(BoltValue::as_str)
+}
+
 /// Extracts bookmarks from a Bolt extra dict.
 ///
 /// Drivers send bookmarks as `{"bookmarks": ["bk:1", "bk:2"]}` in the
@@ -195,6 +251,30 @@ pub trait BoltBackend: Send + Sync + 'static {
         transaction: &TransactionHandle,
     ) -> Result<(), BoltError>;
 
+    // -- Interruption --
+
+    /// Stops the work `session` is doing: the client sent RESET, or
+    /// disconnected, while [`execute`](Self::execute) or
+    /// [`begin_transaction`](Self::begin_transaction) ran for it.
+    ///
+    /// RESET is Bolt's "stop what you are doing", which drivers send to
+    /// abandon a statement (and cypher-shell sends on Ctrl-C). A backend
+    /// that can cancel running work should do it here, for example by
+    /// triggering the statement's cancellation token, and let the running
+    /// call return an error (Neo4j answers with
+    /// `Neo.ClientError.Transaction.Terminated`). The connection sends that
+    /// answer, IGNORED for the messages the client sent before the RESET, and
+    /// then handles the RESET as usual ([`reset_session`](Self::reset_session)).
+    /// After a disconnect it cleans up as always: the open transaction is
+    /// rolled back and the session closed.
+    ///
+    /// Called at most once per call. The call runs on a task of its own, so
+    /// `interrupt` reaches it even while it holds its thread (for example in
+    /// `tokio::task::block_in_place`); `interrupt` runs on the connection's
+    /// task and should return quickly. The default does nothing: the call
+    /// runs to completion. A backend that wraps another should forward it.
+    async fn interrupt(&self, _session: &SessionHandle) {}
+
     // -- Server info --
 
     /// Returns metadata to include in the HELLO SUCCESS response.
@@ -206,7 +286,26 @@ pub trait BoltBackend: Send + Sync + 'static {
     ///
     /// The default implementation returns an error indicating that routing
     /// is not supported. Single-server backends should override this to
-    /// return a table pointing to themselves.
+    /// return a table pointing to themselves, at an address the client can
+    /// reach: a bind address such as `0.0.0.0:7687` sends `neo4j://` drivers
+    /// nowhere. [`routing_address`] gives the address the client connected
+    /// to and [`RoutingTable::single_server`] builds the table:
+    ///
+    /// ```rust,ignore
+    /// async fn route(
+    ///     &self,
+    ///     routing_context: &BoltDict,
+    ///     _bookmarks: &[String],
+    ///     db: Option<&str>,
+    /// ) -> Result<RoutingTable, BoltError> {
+    ///     let address = self
+    ///         .advertised_address // configured, if any
+    ///         .as_deref()
+    ///         .or_else(|| routing_address(routing_context))
+    ///         .unwrap_or(&self.bind_address);
+    ///     Ok(RoutingTable::single_server(address, db.unwrap_or("neo4j")))
+    /// }
+    /// ```
     async fn route(
         &self,
         _routing_context: &BoltDict,

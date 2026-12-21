@@ -25,8 +25,8 @@ use boltr::message::{ClientMessage, ServerMessage};
 use boltr::server::handshake::{client_handshake, default_client_proposals};
 use boltr::server::{
     AuthContext, AuthCredentials, AuthInfo, AuthValidator, BoltBackend, BoltRecord, BoltServer,
-    ResultMetadata, ResultStream, RoutingServer, RoutingTable, SessionConfig, SessionHandle,
-    SessionProperty, TransactionHandle,
+    ResultMetadata, ResultStream, RoutingTable, SessionConfig, SessionHandle, SessionProperty,
+    TransactionHandle, routing_address,
 };
 use boltr::status;
 use boltr::types::{
@@ -58,6 +58,9 @@ struct MockState {
 /// - `ECHO`: one record holding the parameters dictionary
 /// - `WHOAMI`: one record holding the principal set by LOGON
 /// - `IN_TX`: one record, whether the statement runs in a transaction
+/// - `SLEEP`: runs until the session is interrupted, then fails
+/// - `BLOCK`: the same, holding its thread (`block_in_place`) meanwhile
+/// - `WAIT ms`: one record after `ms` milliseconds, interrupted or not
 #[derive(Clone, Default)]
 struct MockBackend(Arc<MockState>);
 
@@ -215,6 +218,31 @@ impl BoltBackend for MockBackend {
                 Ok(single("principal", BoltValue::String(principal)))
             }
             ["IN_TX"] => Ok(single("in_tx", BoltValue::Boolean(transaction.is_some()))),
+            ["SLEEP"] => {
+                let interrupted = format!("interrupt {}", session.0);
+                self.wait_until("interrupt", |b| b.count(&interrupted) > 0)
+                    .await;
+                Err(BoltError::Query {
+                    code: "Neo.ClientError.Transaction.Terminated".into(),
+                    message: "interrupted".into(),
+                })
+            }
+            ["BLOCK"] => tokio::task::block_in_place(|| {
+                let interrupted = format!("interrupt {}", session.0);
+                let deadline = std::time::Instant::now() + TIMEOUT;
+                while self.count(&interrupted) == 0 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(BoltError::Query {
+                    code: "Neo.ClientError.Transaction.Terminated".into(),
+                    message: "interrupted".into(),
+                })
+            }),
+            ["WAIT", ms] => {
+                let ms = ms.parse().expect("milliseconds");
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Ok(rows(1))
+            }
             _ => Err(BoltError::Query {
                 code: "Neo.ClientError.Statement.SyntaxError".into(),
                 message: format!("mock cannot run {query:?}"),
@@ -253,6 +281,10 @@ impl BoltBackend for MockBackend {
         Ok(())
     }
 
+    async fn interrupt(&self, session: &SessionHandle) {
+        self.log(format!("interrupt {}", session.0));
+    }
+
     async fn get_server_info(&self) -> Result<BoltDict, BoltError> {
         Ok(BoltDict::from([(
             "server".to_string(),
@@ -262,22 +294,14 @@ impl BoltBackend for MockBackend {
 
     async fn route(
         &self,
-        _routing_context: &BoltDict,
+        routing_context: &BoltDict,
         bookmarks: &[String],
         db: Option<&str>,
     ) -> Result<RoutingTable, BoltError> {
         self.log(format!("route {bookmarks:?} {db:?}"));
-        Ok(RoutingTable {
-            ttl: 300,
-            db: db.unwrap_or("neo4j").to_string(),
-            servers: ["WRITE", "READ", "ROUTE"]
-                .into_iter()
-                .map(|role| RoutingServer {
-                    addresses: vec!["localhost:7687".into()],
-                    role: role.into(),
-                })
-                .collect(),
-        })
+        // The address the client connected to, as a single server answers.
+        let address = routing_address(routing_context).unwrap_or("localhost:7687");
+        Ok(RoutingTable::single_server(address, db.unwrap_or("neo4j")))
     }
 }
 
@@ -607,7 +631,7 @@ async fn full_session_over_tcp() {
         .send(&ClientMessage::Route {
             routing: BoltDict::from([(
                 "address".to_string(),
-                BoltValue::String("localhost:7687".into()),
+                BoltValue::String("db.example.com:7687".into()),
             )]),
             bookmarks: vec!["bk:1".into()],
             extra: BoltDict::from([("db".to_string(), BoltValue::String("neo4j".into()))]),
@@ -623,6 +647,17 @@ async fn full_session_over_tcp() {
         panic!("rt without servers: {rt:?}");
     };
     assert_eq!(servers.len(), 3);
+    for server in servers {
+        let BoltValue::Dict(server) = server else {
+            panic!("server entry is not a dict: {server:?}");
+        };
+        assert_eq!(
+            server.get("addresses"),
+            Some(&BoltValue::List(vec![BoltValue::String(
+                "db.example.com:7687".into()
+            )]))
+        );
+    }
 
     // TELEMETRY.
     client.send(&ClientMessage::Telemetry { api: 1 }).await;
@@ -1681,6 +1716,209 @@ async fn disconnect_mid_stream_releases_the_session() {
     let mut client = RawClient::login(addr).await;
     let (records, _) = client.query("ROWS 1").await;
     assert_eq!(records.len(), 1);
+}
+
+/// RESET is Bolt's "stop what you are doing": a RESET sent while a statement
+/// runs reaches the backend before the statement ends, the statement's
+/// FAILURE comes back, the PULL sent before the RESET is IGNORED, and the
+/// connection is usable again.
+#[tokio::test]
+async fn reset_interrupts_a_running_statement() {
+    let (addr, backend) = start_default_server().await;
+    let mut client = RawClient::login(addr).await;
+    for msg in [
+        run("SLEEP"),
+        ClientMessage::pull_all(),
+        ClientMessage::Reset,
+    ] {
+        client.send(&msg).await;
+    }
+    assert_eq!(
+        client.failure().await,
+        "Neo.ClientError.Transaction.Terminated"
+    );
+    client.ignored().await;
+    client.success().await;
+    assert_eq!(backend.count("interrupt s0"), 1);
+
+    let (records, _) = client.query("ROWS 2").await;
+    assert_eq!(ints(&records), vec![0, 1]);
+}
+
+/// A backend that holds its thread while it works (`block_in_place`, as
+/// CPU-bound engines do) is interrupted all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reset_interrupts_a_statement_that_blocks_its_thread() {
+    let (addr, backend) = start_default_server().await;
+    let mut client = RawClient::login(addr).await;
+    client.send(&run("BLOCK")).await;
+    backend
+        .wait_until("statement start", |b| b.count("execute") == 1)
+        .await;
+    client.send(&ClientMessage::Reset).await;
+    assert_eq!(
+        client.failure().await,
+        "Neo.ClientError.Transaction.Terminated"
+    );
+    client.success().await;
+    assert_eq!(backend.count("interrupt s0"), 1);
+}
+
+/// A backend that does not stop on `interrupt` still gets the statement's
+/// answer sent, and what the client sent between the statement and the RESET
+/// is IGNORED rather than run.
+#[tokio::test]
+async fn messages_before_a_reset_are_ignored_after_a_finished_statement() {
+    let (addr, backend) = start_default_server().await;
+    let mut client = RawClient::login(addr).await;
+    for msg in [
+        run("WAIT 300"),
+        ClientMessage::pull_all(),
+        run("ROWS 1"),
+        ClientMessage::pull_all(),
+        ClientMessage::Reset,
+    ] {
+        client.send(&msg).await;
+    }
+    client.success().await;
+    for _ in 0..3 {
+        client.ignored().await;
+    }
+    client.success().await;
+    assert_eq!(backend.count("interrupt s0"), 1);
+    assert_eq!(backend.count("execute"), 1, "{:#?}", backend.events());
+
+    let (records, _) = client.query("ROWS 1").await;
+    assert_eq!(records.len(), 1);
+}
+
+/// A client that leaves while a statement runs interrupts it, and the
+/// session is still rolled back and closed.
+#[tokio::test]
+async fn disconnect_interrupts_a_running_statement() {
+    let (addr, backend) = start_default_server().await;
+    let mut client = RawClient::login(addr).await;
+    client.send(&begin()).await;
+    client.success().await;
+    client.send(&run("SLEEP")).await;
+    backend
+        .wait_until("statement start", |b| b.count("execute") == 1)
+        .await;
+    drop(client);
+
+    backend
+        .wait_until("session close", |b| b.count("close_session") == 1)
+        .await;
+    assert_eq!(backend.count("interrupt s0"), 1);
+    assert_eq!(backend.count("rollback"), 1);
+}
+
+/// GOODBYE after a pipelined statement is an orderly end: the statement runs
+/// to its end, its records are sent and nothing is interrupted.
+#[tokio::test]
+async fn goodbye_behind_a_statement_does_not_interrupt_it() {
+    let (addr, backend) = start_default_server().await;
+    let mut client = RawClient::login(addr).await;
+    for msg in [
+        run("WAIT 100"),
+        ClientMessage::pull_all(),
+        ClientMessage::Goodbye,
+    ] {
+        client.send(&msg).await;
+    }
+    client.write.shutdown().await.unwrap();
+    client.success().await;
+    let (records, _) = client.records().await;
+    assert_eq!(records.len(), 1);
+    client.expect_closed().await;
+    backend
+        .wait_until("session close", |b| b.count("close_session") == 1)
+        .await;
+    assert_eq!(backend.count("interrupt"), 0);
+}
+
+/// An `AsyncWrite` that counts the writes it gets.
+#[derive(Default)]
+struct CountingWriter {
+    writes: usize,
+    bytes: Vec<u8>,
+}
+
+impl tokio::io::AsyncWrite for CountingWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.writes += 1;
+        self.bytes.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A PULL's records reach the stream in a few writes (one TCP packet or TLS
+/// record each), not one write per record.
+#[tokio::test]
+async fn pulled_records_are_written_in_batches() {
+    let mut input = Vec::new();
+    for msg in [
+        hello(),
+        logon_none(),
+        run("ROWS 1000"),
+        ClientMessage::pull_all(),
+        ClientMessage::Goodbye,
+    ] {
+        let mut payload = BytesMut::new();
+        encode_client_message(&mut payload, &msg);
+        ChunkWriter::new(&mut input)
+            .write_message(&payload)
+            .await
+            .unwrap();
+    }
+    let mut output = CountingWriter::default();
+    let mut conn = boltr::server::connection::Connection::new(
+        std::io::Cursor::new(input),
+        &mut output,
+        Arc::new(MockBackend::default()),
+        Arc::new(boltr::server::SessionManager::new(None)),
+        None,
+        "127.0.0.1:7687".parse().unwrap(),
+        None,
+    );
+    conn.run().await.unwrap();
+    drop(conn);
+
+    // HELLO, LOGON and RUN get a write each; the 1000 records go with the
+    // PULL's SUCCESS.
+    assert!(output.writes <= 4, "{} writes", output.writes);
+    let mut reader = ChunkReader::new(std::io::Cursor::new(output.bytes));
+    let mut records = 0;
+    let summary = loop {
+        match decode_server_message(&reader.read_message().await.unwrap()).unwrap() {
+            ServerMessage::Record { .. } => records += 1,
+            ServerMessage::Success { metadata } if metadata.contains_key("has_more") => {
+                break metadata;
+            }
+            ServerMessage::Success { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(records, 1000);
+    assert!(!has_more(&summary));
 }
 
 /// Regression: when the session limit rejected a HELLO, the backend session

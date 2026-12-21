@@ -2,7 +2,8 @@
 //!
 //! The backend understands two fake statements: `ROWS n`, which returns `n`
 //! records `[i]` (column `i`, `i` from 0), and `FAIL <neo4j code>`, which
-//! fails with that Neo4j status code. Any credentials are accepted.
+//! fails with that Neo4j status code. Any credentials are accepted, and
+//! `neo4j://` drivers are routed back to the address they connected to.
 //!
 //! ```text
 //! cargo run --example driver_server -- 127.0.0.1:7687
@@ -21,8 +22,8 @@ use tokio::net::TcpListener;
 
 use boltr::error::BoltError;
 use boltr::server::{
-    BoltBackend, BoltRecord, BoltServer, ResultMetadata, ResultStream, SessionConfig,
-    SessionHandle, SessionProperty, TransactionHandle,
+    BoltBackend, BoltRecord, BoltServer, ResultMetadata, ResultStream, RoutingTable, SessionConfig,
+    SessionHandle, SessionProperty, TransactionHandle, routing_address,
 };
 use boltr::types::{BoltDict, BoltValue};
 
@@ -126,6 +127,18 @@ impl BoltBackend for RowsBackend {
             "server".to_string(),
             BoltValue::String(format!("BoltR/{}", env!("CARGO_PKG_VERSION"))),
         )]))
+    }
+
+    async fn route(
+        &self,
+        routing_context: &BoltDict,
+        _bookmarks: &[String],
+        db: Option<&str>,
+    ) -> Result<RoutingTable, BoltError> {
+        // One server in every role, at the address the driver used, which is
+        // reachable even when the server listens on 0.0.0.0.
+        let address = routing_address(routing_context).unwrap_or("localhost:7687");
+        Ok(RoutingTable::single_server(address, db.unwrap_or("neo4j")))
     }
 }
 

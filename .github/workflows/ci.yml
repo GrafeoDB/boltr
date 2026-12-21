@@ -78,6 +78,9 @@ jobs:
       - name: FAILURE codes over Bolt 5.7 (neo4j 6.1.0)
         run: uv run tests/drivers/python/failure_codes.py
 
+      - name: neo4j:// routing to the address the driver used (neo4j 6.1.0)
+        run: uv run tests/drivers/python/routing.py
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest

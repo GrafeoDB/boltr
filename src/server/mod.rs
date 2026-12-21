@@ -12,7 +12,7 @@ pub use auth::{AuthContext, AuthInfo, AuthValidator};
 pub use backend::{
     AccessMode, AuthCredentials, BoltBackend, BoltRecord, ResultMetadata, ResultStream,
     RoutingServer, RoutingTable, SessionConfig, SessionHandle, SessionProperty, TransactionHandle,
-    extract_bookmarks,
+    extract_bookmarks, routing_address,
 };
 pub use builder::BoltServer;
 #[cfg(feature = "tls")]

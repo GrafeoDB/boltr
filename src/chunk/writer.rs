@@ -11,6 +11,8 @@ const MAX_CHUNK_SIZE: usize = 65535;
 pub struct ChunkWriter<W> {
     writer: W,
     max_chunk_size: usize,
+    /// Framed messages not yet handed to `writer` (see `queue_message`).
+    queued: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
@@ -18,6 +20,7 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
         Self {
             writer,
             max_chunk_size: MAX_CHUNK_SIZE,
+            queued: Vec::new(),
         }
     }
 
@@ -28,18 +31,37 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
     /// writer in a single `write_all`, so an unbuffered TCP or TLS stream sees
     /// one write (one TLS record) per message instead of one per header.
     pub async fn write_message(&mut self, data: &[u8]) -> Result<(), BoltError> {
+        self.queue_message(data);
+        self.write_queued().await
+    }
+
+    /// Frames a message in memory, to be written with the next
+    /// [`write_message`](Self::write_message) or `write_queued`, so a batch of
+    /// messages (the RECORDs of a PULL) reaches the stream as one write.
+    pub(crate) fn queue_message(&mut self, data: &[u8]) {
         let chunk_count = data.len().div_ceil(self.max_chunk_size);
-        let mut framed = Vec::with_capacity(data.len() + 2 * chunk_count + 2);
+        self.queued.reserve(data.len() + 2 * chunk_count + 2);
         for chunk in data.chunks(self.max_chunk_size) {
             // `max_chunk_size` is 65535, so every chunk length fits in a u16.
             let len = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
-            framed.extend_from_slice(&len.to_be_bytes());
-            framed.extend_from_slice(chunk);
+            self.queued.extend_from_slice(&len.to_be_bytes());
+            self.queued.extend_from_slice(chunk);
         }
 
         // Terminator.
-        framed.extend_from_slice(&[0x00, 0x00]);
-        self.writer.write_all(&framed).await?;
+        self.queued.extend_from_slice(&[0x00, 0x00]);
+    }
+
+    /// The size of the queued messages, in bytes.
+    pub(crate) fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// Writes the queued messages, without flushing.
+    pub(crate) async fn write_queued(&mut self) -> Result<(), BoltError> {
+        // Taken, not cleared, so one large message does not keep its buffer.
+        let queued = std::mem::take(&mut self.queued);
+        self.writer.write_all(&queued).await?;
         Ok(())
     }
 
