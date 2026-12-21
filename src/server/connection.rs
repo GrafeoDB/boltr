@@ -1,6 +1,7 @@
 //! Per-TCP-connection Bolt handler.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,8 @@ use crate::message::decode::decode_client_message;
 use crate::message::encode::encode_server_message;
 use crate::message::request::ClientMessage;
 use crate::message::response::ServerMessage;
+use crate::message::sig;
+use crate::packstream::marker::TINY_STRUCT_NIBBLE;
 use crate::server::auth::AuthValidator;
 use crate::server::backend::{
     AuthCredentials, BoltBackend, BoltRecord, SessionConfig, SessionHandle, SessionProperty,
@@ -34,6 +37,18 @@ const CLOSE_LINGER: Duration = Duration::from_secs(1);
 /// Maximum number of results a transaction may keep open at once. Each one
 /// buffers its records until it is pulled or discarded.
 const MAX_OPEN_RESULTS: usize = 1024;
+
+/// RECORDs of a PULL are queued and written together, at the SUCCESS that
+/// ends the batch or once this many bytes are queued, so a result streams in
+/// few writes (and TCP packets or TLS records) instead of one per record.
+const WRITE_BATCH: usize = 64 * 1024;
+
+/// Messages, and their bytes, read ahead while a backend call runs (see
+/// `interruptible`): the connection stops reading once this many are waiting,
+/// until the call returns. Thresholds, not caps: the last read can add one
+/// message of up to the maximum message size.
+const MAX_READ_AHEAD: usize = 64;
+const MAX_READ_AHEAD_BYTES: usize = 256 * 1024;
 
 /// Buffered query results waiting for PULL/DISCARD.
 struct PendingResult {
@@ -144,6 +159,8 @@ pub struct Connection<R, W, B: BoltBackend> {
     session: Option<SessionHandle>,
     transaction: Option<TransactionHandle>,
     results: OpenResults,
+    /// Reads done while a backend call ran, handled before reading on.
+    read_ahead: VecDeque<Result<BytesMut, BoltError>>,
     peer_addr: SocketAddr,
     /// The negotiated Bolt version, which decides the form of FAILURE.
     version: (u8, u8),
@@ -189,6 +206,7 @@ where
             session: None,
             transaction: None,
             results: OpenResults::default(),
+            read_ahead: VecDeque::new(),
             peer_addr,
             version: (5, 4),
             peer_gone: false,
@@ -207,8 +225,11 @@ where
     }
 
     /// Sets the message size limit that applies before authentication
-    /// (capped by the general maximum message size).
-    pub(crate) fn set_max_unauthenticated_message_size(&mut self, bytes: usize) {
+    /// (capped by the general maximum message size), as
+    /// [`BoltServer::max_unauthenticated_message_size`](crate::server::BoltServer::max_unauthenticated_message_size)
+    /// does for the connections it accepts. Without this call it is
+    /// [`DEFAULT_MAX_UNAUTHENTICATED_MESSAGE_SIZE`].
+    pub fn set_max_unauthenticated_message_size(&mut self, bytes: usize) {
         self.max_unauthenticated_message_size = bytes;
         self.apply_message_size_limit();
     }
@@ -226,7 +247,13 @@ where
 
     /// Closes the connection if it has not authenticated by `deadline`, and
     /// again if it stays unauthenticated for `timeout` after a LOGOFF.
-    pub(crate) fn set_auth_deadline(&mut self, timeout: Duration, deadline: Instant) {
+    ///
+    /// [`BoltServer::handshake_timeout`](crate::server::BoltServer::handshake_timeout)
+    /// does this for the connections it accepts, with `deadline` measured
+    /// from the accept: for a connection built by hand, pass the moment it
+    /// was accepted plus `timeout`. Without this call an unauthenticated
+    /// connection may stay open indefinitely.
+    pub fn set_auth_deadline(&mut self, timeout: Duration, deadline: Instant) {
         self.auth_timeout = Some(timeout);
         self.auth_deadline = Some(deadline);
     }
@@ -299,6 +326,20 @@ where
                 continue;
             }
 
+            if !is_signal(&msg_bytes, sig::RESET)
+                && self
+                    .read_ahead
+                    .iter()
+                    .flatten()
+                    .any(|m| is_signal(m, sig::RESET))
+            {
+                // A RESET read while the backend worked interrupts every
+                // message before it that has not started (Bolt's INTERRUPTED
+                // state).
+                self.send_ignored().await?;
+                continue;
+            }
+
             let msg = match decode_client_message(&msg_bytes) {
                 Ok(msg) => msg,
                 Err(e) => {
@@ -349,12 +390,14 @@ where
                 break;
             }
 
-            if let Err(e) = self.handle_message(&msg).await {
+            // Handlers change the state only once they succeed.
+            let state_on_failure = self.state.transition_failure(&msg);
+            if let Err(e) = self.handle_message(msg).await {
                 tracing::debug!(%self.peer_addr, error = %e, "handler error");
                 let meta = e.to_failure_metadata_for(self.version);
                 self.send_message(&ServerMessage::Failure { metadata: meta })
                     .await?;
-                self.state = self.state.transition_failure(&msg);
+                self.state = state_on_failure;
             }
 
             if let Some(ref session) = self.session {
@@ -366,20 +409,20 @@ where
 
     /// Reads the next message, or returns `None` when the connection should
     /// close (peer closed, I/O error, framing violation or authentication
-    /// timeout).
+    /// timeout). Reads done ahead while a backend call ran come first.
     async fn next_message(&mut self) -> Option<BytesMut> {
-        let read = match (self.authenticated, self.auth_deadline) {
-            (false, Some(deadline)) => {
-                if let Ok(result) =
-                    tokio::time::timeout_at(deadline, self.reader.read_message()).await
-                {
-                    result
-                } else {
-                    tracing::debug!(%self.peer_addr, "authentication timed out");
-                    return None;
-                }
+        let read = if let Some(read) = self.read_ahead.pop_front() {
+            read
+        } else if let (false, Some(deadline)) = (self.authenticated, self.auth_deadline) {
+            if let Ok(result) = tokio::time::timeout_at(deadline, self.reader.read_message()).await
+            {
+                result
+            } else {
+                tracing::debug!(%self.peer_addr, "authentication timed out");
+                return None;
             }
-            _ => self.reader.read_message().await,
+        } else {
+            self.reader.read_message().await
         };
 
         match read {
@@ -423,10 +466,10 @@ where
         }
     }
 
-    async fn handle_message(&mut self, msg: &ClientMessage) -> Result<(), BoltError> {
+    async fn handle_message(&mut self, msg: ClientMessage) -> Result<(), BoltError> {
         match msg {
-            ClientMessage::Hello { extra } => self.handle_hello(extra).await,
-            ClientMessage::Logon { auth } => self.handle_logon(auth).await,
+            ClientMessage::Hello { extra } => self.handle_hello(&extra).await,
+            ClientMessage::Logon { auth } => self.handle_logon(&auth).await,
             ClientMessage::Logoff => self.handle_logoff().await,
             ClientMessage::Goodbye => {
                 self.state = ConnectionState::Defunct;
@@ -438,8 +481,8 @@ where
                 parameters,
                 extra,
             } => self.handle_run(query, parameters, extra).await,
-            ClientMessage::Pull { extra } => self.handle_pull(extra).await,
-            ClientMessage::Discard { extra } => self.handle_discard(extra).await,
+            ClientMessage::Pull { extra } => self.handle_pull(&extra).await,
+            ClientMessage::Discard { extra } => self.handle_discard(&extra).await,
             ClientMessage::Begin { extra } => self.handle_begin(extra).await,
             ClientMessage::Commit => self.handle_commit().await,
             ClientMessage::Rollback => self.handle_rollback().await,
@@ -447,7 +490,7 @@ where
                 routing,
                 bookmarks,
                 extra,
-            } => self.handle_route(routing, bookmarks, extra).await,
+            } => self.handle_route(&routing, &bookmarks, &extra).await,
             ClientMessage::Telemetry { .. } => self.handle_telemetry().await,
         }
     }
@@ -589,19 +632,19 @@ where
 
     async fn handle_run(
         &mut self,
-        query: &str,
-        parameters: &BoltDict,
-        extra: &BoltDict,
+        query: String,
+        parameters: BoltDict,
+        extra: BoltDict,
     ) -> Result<(), BoltError> {
         let session = self
             .session
-            .as_ref()
+            .clone()
             .ok_or_else(|| BoltError::Session("no active session".into()))?;
 
         // Switch database if requested.
         if let Some(BoltValue::String(db)) = extra.get("db") {
             self.backend
-                .configure_session(session, SessionProperty::Database(db.clone()))
+                .configure_session(&session, SessionProperty::Database(db.clone()))
                 .await?;
         }
 
@@ -610,10 +653,20 @@ where
             self.results.ensure_capacity()?;
         }
 
-        let result = self
-            .backend
-            .execute(session, query, parameters, extra, self.transaction.as_ref())
-            .await?;
+        let (backend, transaction) = (Arc::clone(&self.backend), self.transaction.clone());
+        let call_session = session.clone();
+        let execute = async move {
+            backend
+                .execute(
+                    &call_session,
+                    &query,
+                    &parameters,
+                    &extra,
+                    transaction.as_ref(),
+                )
+                .await
+        };
+        let result = self.interruptible(&session, execute).await?;
 
         let mut meta = BoltDict::new();
         meta.insert(
@@ -671,9 +724,10 @@ where
             .collect();
 
         for data in batch {
-            self.send_message(&ServerMessage::Record { data }).await?;
+            self.queue_record(data).await?;
         }
 
+        // Its SUCCESS writes the queued records.
         self.finish_stream_batch(qid, end < total).await
     }
 
@@ -710,20 +764,23 @@ where
         Ok(())
     }
 
-    async fn handle_begin(&mut self, extra: &BoltDict) -> Result<(), BoltError> {
+    async fn handle_begin(&mut self, extra: BoltDict) -> Result<(), BoltError> {
         let session = self
             .session
-            .as_ref()
+            .clone()
             .ok_or_else(|| BoltError::Session("no active session".into()))?;
 
         // Switch database if requested.
         if let Some(BoltValue::String(db)) = extra.get("db") {
             self.backend
-                .configure_session(session, SessionProperty::Database(db.clone()))
+                .configure_session(&session, SessionProperty::Database(db.clone()))
                 .await?;
         }
 
-        let tx = self.backend.begin_transaction(session, extra).await?;
+        let backend = Arc::clone(&self.backend);
+        let call_session = session.clone();
+        let begin = async move { backend.begin_transaction(&call_session, &extra).await };
+        let tx = self.interruptible(&session, begin).await?;
         self.transaction = Some(tx);
         self.results.clear();
 
@@ -838,11 +895,26 @@ where
 
     // -- Helpers --
 
+    /// Sends `msg`, after any queued records, and flushes.
     async fn send_message(&mut self, msg: &ServerMessage) -> Result<(), BoltError> {
         let mut buf = BytesMut::new();
         encode_server_message(&mut buf, msg);
         self.writer.write_message(&buf).await?;
         self.writer.flush().await?;
+        Ok(())
+    }
+
+    /// Queues a RECORD for the next `send_message`, writing the queue out
+    /// once it holds [`WRITE_BATCH`] bytes.
+    async fn queue_record(&mut self, data: Vec<BoltValue>) -> Result<(), BoltError> {
+        let mut buf = BytesMut::new();
+        encode_server_message(&mut buf, &ServerMessage::Record { data });
+        self.writer.queue_message(&buf);
+        if self.writer.queued_len() >= WRITE_BATCH {
+            self.writer.write_queued().await?;
+            // WebSocket sends what was written as one message only on flush.
+            self.writer.flush().await?;
+        }
         Ok(())
     }
 
@@ -855,6 +927,74 @@ where
     async fn send_ignored(&mut self) -> Result<(), BoltError> {
         self.send_message(&ServerMessage::Ignored).await
     }
+
+    /// Runs a backend call for `session` while reading on, so a RESET or a
+    /// client that went away is noticed before the call ends.
+    ///
+    /// The call runs on a task of its own: a backend may block its thread
+    /// (`block_in_place`), and this task must still read. A RESET, the end
+    /// of the input or a read error calls [`BoltBackend::interrupt`] (once),
+    /// whether the call has started yet or has already returned: the backend
+    /// keeps it for the session until `reset_session` or `close_session`.
+    /// Every read goes to `read_ahead`, which the message loop handles after
+    /// the call, in order (see [`can_read_ahead`] for when reading stops).
+    async fn interruptible<T: Send + 'static>(
+        &mut self,
+        session: &SessionHandle,
+        call: impl Future<Output = Result<T, BoltError>> + Send + 'static,
+    ) -> Result<T, BoltError> {
+        let mut call = AbortOnDrop(tokio::spawn(call));
+        loop {
+            tokio::select! {
+                joined = &mut call.0 => {
+                    return match joined {
+                        Ok(output) => output,
+                        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                        Err(e) => Err(BoltError::backend(e)),
+                    };
+                }
+                read = self.reader.read_message(), if can_read_ahead(&self.read_ahead) => {
+                    if read.as_ref().is_ok_and(BytesMut::is_empty) {
+                        continue; // NOOP
+                    }
+                    let interrupt = read.as_ref().map_or(true, |message| is_signal(message, sig::RESET));
+                    self.read_ahead.push_back(read);
+                    if interrupt {
+                        self.backend.interrupt(session).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Aborts a backend call when the connection stops waiting for it (its
+/// future is dropped), as dropping the call itself would.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Whether to read on while a backend call runs: not after a RESET (it
+/// already interrupted), a GOODBYE (the end of input after it is an orderly
+/// close, so the statements before it finish) or an error, nor once
+/// [`MAX_READ_AHEAD`] messages or [`MAX_READ_AHEAD_BYTES`] are waiting.
+fn can_read_ahead(read_ahead: &VecDeque<Result<BytesMut, BoltError>>) -> bool {
+    let ended = read_ahead.back().is_some_and(|read| {
+        read.as_ref().map_or(true, |message| {
+            is_signal(message, sig::RESET) || is_signal(message, sig::GOODBYE)
+        })
+    });
+    let bytes: usize = read_ahead.iter().flatten().map(BytesMut::len).sum();
+    !ended && read_ahead.len() < MAX_READ_AHEAD && bytes < MAX_READ_AHEAD_BYTES
+}
+
+/// Whether `message` is the fieldless message `signature` (RESET, GOODBYE).
+fn is_signal(message: &[u8], signature: u8) -> bool {
+    message == [TINY_STRUCT_NIBBLE, signature]
 }
 
 /// Parses the `n` entry of a PULL or DISCARD extra dictionary.
@@ -912,6 +1052,30 @@ mod tests {
 
     fn extra_n(n: BoltValue) -> BoltDict {
         BoltDict::from([("n".to_string(), n)])
+    }
+
+    #[test]
+    fn reading_ahead_stops_at_reset_goodbye_errors_and_the_limits() {
+        let message = |bytes: &[u8]| Ok(BytesMut::from(bytes));
+        let run = [0xB1, sig::RUN, 0x80];
+        let mut read_ahead = VecDeque::new();
+        assert!(can_read_ahead(&read_ahead));
+        read_ahead.push_back(message(&run));
+        assert!(can_read_ahead(&read_ahead));
+
+        for end in [
+            message(&[TINY_STRUCT_NIBBLE, sig::RESET]),
+            message(&[TINY_STRUCT_NIBBLE, sig::GOODBYE]),
+            Err(BoltError::Io(std::io::ErrorKind::UnexpectedEof.into())),
+        ] {
+            let ended = VecDeque::from([message(&run), end]);
+            assert!(!can_read_ahead(&ended));
+        }
+
+        let full: VecDeque<_> = (0..MAX_READ_AHEAD).map(|_| message(&run)).collect();
+        assert!(!can_read_ahead(&full));
+        let large = VecDeque::from([message(&vec![0; MAX_READ_AHEAD_BYTES])]);
+        assert!(!can_read_ahead(&large));
     }
 
     #[test]

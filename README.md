@@ -14,6 +14,7 @@ Any Bolt-compatible database engine can plug in via the `BoltBackend` trait. Bol
 - **WebSocket:** Optional Bolt-over-WebSocket via `ws` feature flag (tokio-tungstenite)
 - **TLS:** Optional TLS via `tls` feature flag (tokio-rustls), works with both TCP and WebSocket (WSS)
 - **Auth:** Pluggable authentication via `AuthValidator` trait
+- **Interruptible:** A RESET, or a disconnect without GOODBYE, reaches the backend while a statement runs (`BoltBackend::interrupt`)
 - **Observability:** Structured tracing via `tracing` crate
 - **Shutdown:** Stop accepting connections on signal (open connections run until their clients disconnect)
 
@@ -51,6 +52,25 @@ impl BoltBackend for MyDatabase {
 }
 ```
 
+Two optional methods matter for official drivers:
+
+- `interrupt(session)` is called when the client sends RESET, or disconnects without GOODBYE, while `execute` or `begin_transaction` runs. Drivers send RESET to abandon a statement (cypher-shell does on Ctrl-C), so cancel the running statement there and let `execute` return an error. A GOODBYE does not interrupt: a driver that writes and then says GOODBYE expects the write to finish. The interrupt is for the session, not for one call: a driver that sends RUN, PULL and RESET in one write interrupts before `execute` has started, and an interrupt can also come just after it returned. So record it on the session, check it when `execute` or `begin_transaction` starts and while it runs, and clear it in `reset_session` or `close_session`, one of which comes before the session's next call. The call runs on a task of its own, so this works while `execute` holds its thread (`block_in_place`). Messages the client sent between the statement and the RESET are answered with IGNORED.
+- `route(...)` answers `neo4j://` drivers. A single server returns itself in every role, at an address the client can reach: `routing_address(routing_context)` is the host and port the driver connected to, which still works when the server is bound to `0.0.0.0` or published under another port.
+
+```rust
+use boltr::server::{RoutingTable, routing_address};
+
+async fn route(
+    &self,
+    routing_context: &BoltDict,
+    _bookmarks: &[String],
+    db: Option<&str>,
+) -> Result<RoutingTable, BoltError> {
+    let address = routing_address(routing_context).unwrap_or("localhost:7687");
+    Ok(RoutingTable::single_server(address, db.unwrap_or("neo4j")))
+}
+```
+
 ### Starting the Server
 
 ```rust
@@ -83,6 +103,37 @@ Connection limits:
 - `.serve_listener(listener)` serves an already bound `tokio::net::TcpListener`, for example one bound to port 0 in tests.
 
 Errors reach the client as a FAILURE with the Neo4j status code of the `BoltError` (`BoltError::Query` carries its own, for example `boltr::status::TRANSACTION_TIMED_OUT` for a timeout or `TRANSACTION_OUTDATED` for a write conflict, which drivers retry). On Bolt 5.7 and later the FAILURE also carries the GQLSTATUS Neo4j sends with that code, such as `25N14` for a timeout, so drivers show it as `gql_status`; `boltr::status::gql_status(code)` gives it.
+
+### Running Your Own Accept Loop
+
+`BoltServer` covers the usual setup. A server that needs its own listener (to wrap each stream, for example) can run BoltR per connection: the handshake, then a `Connection`. Give the connection the negotiated version, or a Bolt 5.7 driver gets FAILUREs without a GQLSTATUS, and an authentication deadline, or an idle client may stay unauthenticated forever. `BoltServer` also turns Nagle off, reaps idle sessions (`SessionManager::reap_idle`) and backs off on accept errors; a custom loop has to do the same.
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+use boltr::server::{SessionManager, connection::Connection, handshake::server_handshake};
+
+let backend = Arc::new(MyDatabase::new());
+let sessions = Arc::new(SessionManager::new(Some(1000)));
+let timeout = Duration::from_secs(30);
+loop {
+    let (mut stream, peer_addr) = listener.accept().await?;
+    stream.set_nodelay(true)?;
+    let (backend, sessions) = (backend.clone(), sessions.clone());
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let Ok(Ok(version)) = tokio::time::timeout_at(deadline, server_handshake(&mut stream)).await
+        else {
+            return;
+        };
+        let (reader, writer) = tokio::io::split(stream);
+        let mut conn = Connection::new(reader, writer, backend, sessions, None, peer_addr, None);
+        conn.set_version(version);
+        conn.set_auth_deadline(timeout, deadline);
+        let _ = conn.run().await;
+    });
+}
+```
 
 ### Using the Client
 

@@ -19,6 +19,13 @@ pub(crate) const DEFAULT_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 pub struct ChunkReader<R> {
     reader: R,
     max_message_size: usize,
+    /// The message read so far, with the chunk header and the bytes left of
+    /// the current chunk: kept here, not in `read_message`, so a cancelled
+    /// read resumes where it stopped.
+    message: BytesMut,
+    header: [u8; 2],
+    header_len: usize,
+    chunk_remaining: usize,
 }
 
 impl<R: AsyncRead + Unpin> ChunkReader<R> {
@@ -26,6 +33,10 @@ impl<R: AsyncRead + Unpin> ChunkReader<R> {
         Self {
             reader,
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            message: BytesMut::new(),
+            header: [0; 2],
+            header_len: 0,
+            chunk_remaining: 0,
         }
     }
 
@@ -52,35 +63,60 @@ impl<R: AsyncRead + Unpin> ChunkReader<R> {
     /// [`BoltError::Protocol`] when the message would exceed the maximum
     /// message size. After an error the stream position is undefined and the
     /// connection should be closed.
+    ///
+    /// Cancel-safe when the underlying reader's `poll_read` is (as tokio's
+    /// sockets and stream halves are): a read dropped before it completes,
+    /// for example in `tokio::select!`, loses no bytes, and the next call
+    /// continues the same message.
     pub async fn read_message(&mut self) -> Result<BytesMut, BoltError> {
-        let mut message = BytesMut::new();
-
         loop {
-            // Read 2-byte chunk length.
-            let mut header = [0u8; 2];
-            self.reader.read_exact(&mut header).await?;
-            let chunk_len = usize::from(u16::from_be_bytes(header));
+            if self.chunk_remaining > 0 {
+                // Read chunk data straight into the message buffer.
+                self.message.reserve(self.chunk_remaining);
+                let read = (&mut self.reader)
+                    .take(self.chunk_remaining as u64)
+                    .read_buf(&mut self.message)
+                    .await?;
+                if read == 0 {
+                    return Err(unexpected_eof());
+                }
+                self.chunk_remaining -= read;
+                continue;
+            }
+
+            // Read the 2-byte chunk length.
+            let read = self
+                .reader
+                .read(&mut self.header[self.header_len..])
+                .await?;
+            if read == 0 {
+                return Err(unexpected_eof());
+            }
+            self.header_len += read;
+            if self.header_len < self.header.len() {
+                continue;
+            }
+            self.header_len = 0;
+            let chunk_len = usize::from(u16::from_be_bytes(self.header));
 
             if chunk_len == 0 {
                 // End of message.
-                break;
+                return Ok(std::mem::take(&mut self.message));
             }
 
-            if message.len().saturating_add(chunk_len) > self.max_message_size {
+            if self.message.len().saturating_add(chunk_len) > self.max_message_size {
                 return Err(BoltError::Protocol(format!(
                     "message size exceeds limit of {} bytes",
                     self.max_message_size
                 )));
             }
-
-            // Read chunk data straight into the message buffer.
-            let start = message.len();
-            message.resize(start + chunk_len, 0);
-            self.reader.read_exact(&mut message[start..]).await?;
+            self.chunk_remaining = chunk_len;
         }
-
-        Ok(message)
     }
+}
+
+fn unexpected_eof() -> BoltError {
+    BoltError::Io(std::io::ErrorKind::UnexpectedEof.into())
 }
 
 #[cfg(test)]
@@ -199,6 +235,29 @@ mod tests {
         assert_eq!(&reader.read_message().await.unwrap()[..], &[0x22, 0x33]);
         // Clean EOF afterwards is an I/O error, not a hang or panic.
         assert!(matches!(reader.read_message().await, Err(BoltError::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_read_loses_no_bytes() {
+        use tokio::io::AsyncWriteExt;
+
+        // Two chunks and the terminator, one byte at a time. Each byte gets a
+        // single poll of `read_message`, which reads it and is then dropped
+        // (as `tokio::select!` drops the branch that loses); the poll that
+        // reads the last byte completes the message.
+        let wire = [0x00, 0x02, 0x01, 0x02, 0x00, 0x01, 0x03, 0x00, 0x00];
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut reader = ChunkReader::new(server);
+        let mut message = None;
+        for byte in wire {
+            client.write_all(&[byte]).await.unwrap();
+            tokio::select! {
+                biased;
+                read = reader.read_message() => message = Some(read.unwrap()),
+                () = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(&message.expect("message complete")[..], &[1, 2, 3]);
     }
 
     #[tokio::test]
