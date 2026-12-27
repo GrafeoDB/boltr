@@ -1,4 +1,9 @@
-# BoltR
+<picture>
+  <source media="(max-width: 556px) and (prefers-color-scheme: dark), (min-width: 768px) and (max-width: 844px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/GrafeoDB/boltr/main/.github/readme/header-narrow-dark.svg">
+  <source media="(max-width: 556px), (min-width: 768px) and (max-width: 844px)" srcset="https://raw.githubusercontent.com/GrafeoDB/boltr/main/.github/readme/header-narrow-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/GrafeoDB/boltr/main/.github/readme/header-dark.svg">
+  <img alt="boltr: The Bolt v5 wire protocol in pure Rust, so Neo4j drivers can connect." src="https://raw.githubusercontent.com/GrafeoDB/boltr/main/.github/readme/header-light.svg" width="100%">
+</picture>
 
 A standalone, pure Rust implementation of the [Bolt v5.x wire protocol](https://neo4j.com/docs/bolt/current/) - the binary protocol used by Neo4j and other graph databases for client-server communication.
 
